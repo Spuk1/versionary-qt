@@ -24,6 +24,7 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QScrollBar>
 #include <QSettings>
 #include <QSplitter>
 #include <QStackedWidget>
@@ -206,6 +207,41 @@ HistoryWidget::HistoryWidget(GitService *git, RepoManager *repos, QWidget *paren
 }
 
 void HistoryWidget::refresh() {
+    if (m_repos->selectedPath().isEmpty()) {
+        m_selectedOid.clear();
+        m_currentFile.clear();
+        m_details->clear();
+        m_files->clear();
+        m_diffFileLabel->setText("No file selected");
+        m_diff->setDiff({});
+        m_sideDiff->setDiff({});
+        updateEmptyLabel();
+        return;
+    }
+    // Refreshes now also run on fetch/activation. Keep the selected commit
+    // and the scroll position when it still exists, so a background
+    // refresh does not yank the user back to the top.
+    const QString keepOid = m_selectedOid;
+    const int scroll = m_log->verticalScrollBar()->value();
+    updateScopeButtons();
+    m_model->reload(m_search->text());
+    int keepRow = -1;
+    if (!keepOid.isEmpty()) {
+        for (int row = 0; row < m_model->rowCount(); ++row) {
+            if (m_model->data(m_model->index(row, 0), CommitLogModel::OidRole).toString()
+                == keepOid) {
+                keepRow = row;
+                break;
+            }
+        }
+    }
+    if (keepRow >= 0) {
+        m_selectedOid = keepOid;
+        m_log->setCurrentIndex(m_model->index(keepRow, 0));
+        m_log->verticalScrollBar()->setValue(scroll);
+        updateEmptyLabel();
+        return;
+    }
     m_selectedOid.clear();
     m_currentFile.clear();
     m_details->clear();
@@ -213,12 +249,6 @@ void HistoryWidget::refresh() {
     m_diffFileLabel->setText("No file selected");
     m_diff->setDiff({});
     m_sideDiff->setDiff({});
-    if (m_repos->selectedPath().isEmpty()) {
-        updateEmptyLabel();
-        return;
-    }
-    updateScopeButtons();
-    m_model->reload(m_search->text());
     if (m_model->rowCount() > 0)
         m_log->setCurrentIndex(m_model->index(0, 0));
     updateEmptyLabel();

@@ -218,7 +218,12 @@ QString ThemeManager::stylesheet(bool dark) {
         "QStatusBar { background: %1; color: %2; border-top: 1px solid %4; }"
         "QLabel.muted { color: %11; }"
         "QLabel.header { font-size: 17px; font-weight: 600; }"
-        "QLabel.branch { font-size: 13px; }")
+        "QLabel.branch { font-size: 13px; }"
+        // Unresolved-conflict banner: same danger red as the danger buttons,
+        // translucent fill so it stands out in both themes.
+        "QWidget#ConflictBanner { background: rgba(224,85,85,0.16);"
+        " border: 1px solid #e05555; border-radius: 6px; }"
+        "QLabel#ConflictLabel { color: #e05555; font-weight: 600; }")
         .arg(bg, text, panel, border, hover, selected, tabBg, panel2, input, inputBorder,
              dark ? "rgba(255,255,255,0.7)" : "rgba(23,33,51,0.62)", tabChecked);
 }
