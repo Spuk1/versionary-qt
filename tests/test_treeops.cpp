@@ -12,10 +12,8 @@
 #include "ui/SourceTreeWidget.h"
 #include "ui/StagingWidget.h"
 
-#include <QDropEvent>
 #include <QLabel>
 #include <QListWidget>
-#include <QMimeData>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QThreadPool>
@@ -23,9 +21,8 @@
 #include <QtTest/QtTest>
 
 namespace {
-// Must match SourceTreeWidget.cpp roles/mime (tree item contract).
+// Must match SourceTreeWidget.cpp roles (tree item contract).
 constexpr int kRoleRef = Qt::UserRole + 1;
-const char *kBranchMime = "application/x-versionary-branch";
 
 QTreeWidgetItem *findLeafByRef(QTreeWidget *view, const QString &ref) {
     QList<QTreeWidgetItem *> stack;
@@ -39,6 +36,26 @@ QTreeWidgetItem *findLeafByRef(QTreeWidget *view, const QString &ref) {
             stack << item->child(i);
     }
     return nullptr;
+}
+
+// Drives the branch-merge gesture (press on source, move to target, release)
+// the way a mouse does; the tree tracks it without a platform drag loop.
+void dragBranch(QTreeWidget *view, QTreeWidgetItem *from, QTreeWidgetItem *to) {
+    view->expandAll();
+    view->scrollToItem(from);
+    const QPoint start = view->visualItemRect(from).center();
+    const QPoint end = view->visualItemRect(to).center();
+    const QPoint globalStart = view->viewport()->mapToGlobal(start);
+    const QPoint globalEnd = view->viewport()->mapToGlobal(end);
+    QMouseEvent press(QEvent::MouseButtonPress, QPointF(start), QPointF(globalStart),
+                      Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(view->viewport(), &press);
+    QMouseEvent move(QEvent::MouseMove, QPointF(end), QPointF(globalEnd), Qt::NoButton,
+                     Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(view->viewport(), &move);
+    QMouseEvent release(QEvent::MouseButtonRelease, QPointF(end), QPointF(globalEnd),
+                        Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(view->viewport(), &release);
 }
 } // namespace
 
@@ -140,18 +157,12 @@ private slots:
             QCOMPARE(git.currentBranch(), QString("main"));
         }
 
-        // Merge feature into main via branch drag-and-drop (enter then
-        // drop, mirroring a real drag sequence).
+        // Merge feature into main via the branch drag gesture (press, move,
+        // release), mirroring a real mouse drag.
         QTRY_VERIFY_WITH_TIMEOUT(findLeaf("main"), 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(findLeaf("feature"), 15000);
         QSignalSpy merged(&tree, &SourceTreeWidget::branchesChanged);
-        auto *mime = new QMimeData();
-        mime->setData(kBranchMime, "feature");
-        const QPoint target = view->visualItemRect(findLeaf("main")).center();
-        QDragEnterEvent enterEv(target, Qt::CopyAction, mime, Qt::LeftButton, {});
-        QApplication::sendEvent(view->viewport(), &enterEv);
-        QDropEvent drop(QPointF(target), Qt::CopyAction, mime, Qt::LeftButton, {});
-        QApplication::sendEvent(view->viewport(), &drop);
-        delete mime;
+        dragBranch(view, findLeaf("feature"), findLeaf("main"));
         QVERIFY(merged.wait(15000));
         QCOMPARE(git.commitLog(0, 10, {}, {}, false).size(), 2);
 
@@ -244,19 +255,13 @@ private slots:
         QVERIFY(view);
         QTRY_VERIFY_WITH_TIMEOUT(findLeafByRef(view, "feature"), 15000);
         view->expandAll();
+        QTreeWidgetItem *sourceItem = findLeafByRef(view, "feature");
+        QVERIFY(sourceItem);
         QTreeWidgetItem *targetItem = findLeafByRef(view, "main");
         QVERIFY(targetItem);
-        view->scrollToItem(targetItem);
 
         QSignalSpy refreshed(&tree, &SourceTreeWidget::worktreeChanged);
-        auto *mime = new QMimeData();
-        mime->setData(kBranchMime, "feature");
-        const QPoint target = view->visualItemRect(targetItem).center();
-        QDragEnterEvent enterEv(target, Qt::CopyAction, mime, Qt::LeftButton, {});
-        QApplication::sendEvent(view->viewport(), &enterEv);
-        QDropEvent drop(QPointF(target), Qt::CopyAction, mime, Qt::LeftButton, {});
-        QApplication::sendEvent(view->viewport(), &drop);
-        delete mime;
+        dragBranch(view, sourceItem, targetItem);
 
         QVERIFY2(refreshed.wait(15000), "failed merge never asked for a refresh");
         QVERIFY(git.operationState().merging);

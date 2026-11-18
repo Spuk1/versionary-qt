@@ -14,14 +14,11 @@
 #include <QDesktopServices>
 #include <QDialog>
 #include <QDir>
-#include <QDrag>
-#include <QDragEnterEvent>
-#include <QDropEvent>
 #include <QFont>
 #include <QInputDialog>
 #include <QMenu>
 #include <QMessageBox>
-#include <QMimeData>
+#include <QMouseEvent>
 #include <QPointer>
 #include <QStyle>
 #include <QTreeWidget>
@@ -34,7 +31,6 @@ namespace {
 constexpr int kRoleKind = Qt::UserRole;
 constexpr int kRoleRef = Qt::UserRole + 1;
 constexpr int kRoleBase = Qt::UserRole + 2; // leaf text without marker/suffix
-const char *kBranchMime = "application/x-versionary-branch";
 
 QString leafBranch(QTreeWidgetItem *item) {
     if (!item)
@@ -121,71 +117,87 @@ void applyBadges(QTreeWidgetItem *parent, const QMap<QString, QString> &suffixes
     }
 }
 
-// Branch tree with native item-view drag support: QAbstractItemView owns
-// the platform drag loop (Wayland/X11/Windows/macOS), so only the mime
-// payload and the drop-target test are custom here.
+// Branch tree that tracks a branch-onto-branch drag itself with plain mouse
+// events. Merging never leaves this tree, so a platform drag loop (QDrag) is
+// unnecessary — and skipping it avoids Wayland/X11 drag-event quirks. The
+// row under the cursor becomes current while dragging, which is the drop
+// target feedback.
 class BranchTreeWidget : public QTreeWidget {
 public:
-    explicit BranchTreeWidget(QWidget *parent = nullptr) : QTreeWidget(parent) {}
+    explicit BranchTreeWidget(QWidget *parent = nullptr) : QTreeWidget(parent) {
+        // No native drag: the merge gesture is handled below.
+        setDragEnabled(false);
+    }
 
-    // Called on drop with (source branch, target branch).
+    // Called on release over a valid target with (source branch, target).
     std::function<void(const QString &, const QString &)> mergeRequested;
 
 protected:
-    void startDrag(Qt::DropActions) override {
-        QTreeWidgetItem *item = currentItem();
-        const QString branch = leafBranch(item);
-        if (branch.isEmpty())
-            return;
-        auto *mime = new QMimeData;
-        mime->setData(kBranchMime, branch.toUtf8());
-        auto *drag = new QDrag(this);
-        drag->setMimeData(mime);
-        const QRect row = visualItemRect(item);
-        if (row.isValid())
-            drag->setPixmap(viewport()->grab(row));
-        drag->exec(Qt::CopyAction);
+    void mousePressEvent(QMouseEvent *event) override {
+        m_source.clear();
+        m_dragging = false;
+        if (event->button() == Qt::LeftButton) {
+            m_pressPos = event->position().toPoint();
+            m_source = leafBranch(itemAt(m_pressPos));
+        }
+        QTreeWidget::mousePressEvent(event);
     }
 
-    void dragEnterEvent(QDragEnterEvent *event) override {
-        if (dropTarget(event).isEmpty())
-            event->ignore();
-        else
-            event->acceptProposedAction();
-    }
-
-    void dragMoveEvent(QDragMoveEvent *event) override {
-        if (dropTarget(event).isEmpty())
-            event->ignore();
-        else
-            event->acceptProposedAction();
-    }
-
-    void dropEvent(QDropEvent *event) override {
-        const QString source = QString::fromUtf8(event->mimeData()->data(kBranchMime));
-        const QString target = dropTarget(event);
-        if (source.isEmpty() || target.isEmpty()) {
-            event->ignore();
+    void mouseMoveEvent(QMouseEvent *event) override {
+        if (m_source.isEmpty() || !(event->buttons() & Qt::LeftButton)) {
+            QTreeWidget::mouseMoveEvent(event);
             return;
         }
-        if (mergeRequested)
-            mergeRequested(source, target);
-        event->acceptProposedAction();
+        const QPoint pos = event->position().toPoint();
+        if (!m_dragging) {
+            if ((pos - m_pressPos).manhattanLength() < QApplication::startDragDistance()) {
+                QTreeWidget::mouseMoveEvent(event);
+                return;
+            }
+            m_dragging = true;
+            setCursor(Qt::ClosedHandCursor);
+        }
+        if (QTreeWidgetItem *target = targetItemAt(pos, m_source))
+            setCurrentItem(target);
+        event->accept();
+    }
+
+    void mouseReleaseEvent(QMouseEvent *event) override {
+        if (event->button() == Qt::LeftButton && m_dragging) {
+            const QString source = m_source;
+            m_dragging = false;
+            m_source.clear();
+            unsetCursor();
+            const QString target = targetRefAt(event->position().toPoint(), source);
+            if (!target.isEmpty() && mergeRequested)
+                mergeRequested(source, target);
+            event->accept();
+            return;
+        }
+        m_dragging = false;
+        m_source.clear();
+        QTreeWidget::mouseReleaseEvent(event);
     }
 
 private:
-    // A drop is valid when it carries a branch ref and lands on a different
-    // local branch leaf.
-    QString dropTarget(const QDropEvent *event) const {
-        if (!event->mimeData()->hasFormat(kBranchMime))
-            return {};
-        const QString source = QString::fromUtf8(event->mimeData()->data(kBranchMime));
-        QTreeWidgetItem *item = itemAt(event->position().toPoint());
-        if (!item || item->data(0, kRoleKind).toString() != "local-branch")
-            return {};
-        const QString target = item->data(0, kRoleRef).toString();
-        return target == source ? QString() : target;
+    // A drop is valid when it lands on a local branch leaf that is not the
+    // branch being dragged.
+    QTreeWidgetItem *targetItemAt(const QPoint &pos, const QString &source) const {
+        QTreeWidgetItem *item = itemAt(pos);
+        if (!item || item->data(0, kRoleKind).toString() != "local-branch"
+            || item->data(0, kRoleRef).toString() == source)
+            return nullptr;
+        return item;
     }
+
+    QString targetRefAt(const QPoint &pos, const QString &source) const {
+        QTreeWidgetItem *item = targetItemAt(pos, source);
+        return item ? item->data(0, kRoleRef).toString() : QString();
+    }
+
+    QString m_source;
+    QPoint m_pressPos;
+    bool m_dragging = false;
 };
 } // namespace
 
@@ -199,12 +211,9 @@ SourceTreeWidget::SourceTreeWidget(GitService *git, RepoManager *repos, QWidget 
     m_tree->setHeaderHidden(true);
     m_tree->setContextMenuPolicy(Qt::CustomContextMenu);
     m_tree->setMinimumWidth(200);
-    // Native view drag: a branch leaf dragged onto another local branch
-    // merges it. QAbstractItemView runs the platform drag loop, so this
-    // works with Wayland/X11/macOS/Windows alike.
-    m_tree->setDragDropMode(QAbstractItemView::DragDrop);
-    m_tree->setDefaultDropAction(Qt::CopyAction);
-    m_tree->setDropIndicatorShown(true);
+    // A branch leaf dragged onto another local branch merges it. The
+    // gesture is tracked by BranchTreeWidget itself, so no native drag
+    // mode (and no platform drag loop) is involved.
     static_cast<BranchTreeWidget *>(m_tree)->mergeRequested =
         [this](const QString &source, const QString &target) {
             mergeBranches(source, target);
